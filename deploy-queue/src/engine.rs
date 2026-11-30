@@ -16,7 +16,9 @@ use crate::health::{Health, ShardView, ValidatorView};
 use crate::node::{
     ChainSnapshot, NodeDeployStatus, NodeError, NodeHttp, ShardValues, SubmitOutcome,
 };
-use crate::record::{decode_deploy, encode_deploy, DeployView, QueueRecord, QueueState, Sig};
+use crate::record::{
+    decode_deploy, encode_deploy, DeployView, Eviction, QueueRecord, QueueState, Sig,
+};
 use crate::store::{Batch, QueueStore, StoreError, PAYLOAD_BUDGET};
 
 const RETRY_FLOOR: Duration = Duration::from_secs(1);
@@ -28,6 +30,7 @@ const TRANSITION_BUFFER: usize = 4096;
 pub const COMMAND_BUFFER: usize = 1024;
 /// Commands handled before their changes are committed together.
 const COMMIT_BATCH: usize = 256;
+const MAX_OPERATOR_PENDING_PAGE_SIZE: usize = 100;
 
 const ALL_STATES: [QueueState; 7] = [
     QueueState::Queued,
@@ -43,7 +46,28 @@ const ALL_STATES: [QueueState; 7] = [
 #[derive(Debug, Clone)]
 pub struct Transition {
     pub sig: Sig,
-    pub view: DeployView,
+    pub view: Option<DeployView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvictionOutcome {
+    Removed,
+    RetriesStopped,
+    AlreadyIncluded,
+    AlreadyDecided,
+    NotFound,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OperatorDeploy {
+    pub sequence: u64,
+    pub deploy_id: String,
+    pub deployer: String,
+    pub state: &'static str,
+    pub accepted_at_ms: i64,
+    pub submissions: u32,
+    pub payload_bytes: u64,
 }
 
 /// The state of each watched deploy at subscription, and every transition
@@ -104,6 +128,16 @@ pub enum Command {
     Snapshot {
         reply: oneshot::Sender<QueueSnapshot>,
     },
+    OperatorPending {
+        limit: usize,
+        after_sequence: Option<u64>,
+        reply: oneshot::Sender<Vec<OperatorDeploy>>,
+    },
+    Evict {
+        sig: Sig,
+        reason: String,
+        reply: oneshot::Sender<EvictionOutcome>,
+    },
     Connected(ChainSnapshot),
     Disconnected,
     Node(NodeEvent),
@@ -158,6 +192,24 @@ impl EngineHandle {
     pub async fn snapshot(&self) -> Result<QueueSnapshot, EngineStopped> {
         self.ask(|reply| Command::Snapshot { reply }).await
     }
+
+    pub async fn pending_for_operator(
+        &self,
+        limit: usize,
+        after_sequence: Option<u64>,
+    ) -> Result<Vec<OperatorDeploy>, EngineStopped> {
+        self.ask(|reply| Command::OperatorPending {
+            limit,
+            after_sequence,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn evict(&self, sig: Sig, reason: String) -> Result<EvictionOutcome, EngineStopped> {
+        self.ask(|reply| Command::Evict { sig, reason, reply })
+            .await
+    }
 }
 
 /// Where a `Pending` answer from the node leaves a deploy that names no
@@ -203,7 +255,7 @@ impl IndexKeys {
     }
 }
 
-type Effect = Box<dyn FnOnce() + Send>;
+type Effect = Box<dyn FnOnce(&HashMap<Sig, QueueRecord>) + Send>;
 type IntakeResult = Result<Sig, IntakeError>;
 
 struct CreatedSample {
@@ -223,6 +275,9 @@ pub struct Engine {
     node: NodeHttp,
     commands: mpsc::Sender<Command>,
     records: HashMap<Sig, QueueRecord>,
+    evictions: HashMap<Sig, Eviction>,
+    dirty_evictions: HashSet<Sig>,
+    removed_evictions: Vec<Sig>,
     counts: HashMap<QueueState, usize>,
     /// Queued deploys whose window is open, by (last includable block,
     /// sequence): released earliest deadline first.
@@ -281,6 +336,7 @@ impl Engine {
         commands: mpsc::Sender<Command>,
     ) -> Result<Self, StoreError> {
         let records: HashMap<Sig, QueueRecord> = store.load()?.into_iter().collect();
+        let evictions = store.load_evictions()?.into_iter().collect();
         let mut counts: HashMap<QueueState, usize> =
             ALL_STATES.iter().map(|state| (*state, 0)).collect();
         for record in records.values() {
@@ -308,6 +364,9 @@ impl Engine {
             node,
             commands,
             records: HashMap::new(),
+            evictions,
+            dirty_evictions: HashSet::new(),
+            removed_evictions: Vec::new(),
             counts,
             ready: BTreeMap::new(),
             waiting: BTreeMap::new(),
@@ -380,7 +439,12 @@ impl Engine {
     /// Commits every change since the last commit, then answers, broadcasts
     /// and sends what waited for it.
     fn commit(&mut self) -> Result<(), StoreError> {
-        if !self.dirty.is_empty() || !self.removed.is_empty() || !self.dropped_payloads.is_empty() {
+        if !self.dirty.is_empty()
+            || !self.removed.is_empty()
+            || !self.dropped_payloads.is_empty()
+            || !self.dirty_evictions.is_empty()
+            || !self.removed_evictions.is_empty()
+        {
             let batch = Batch {
                 records: self
                     .dirty
@@ -398,6 +462,12 @@ impl Engine {
                     .collect(),
                 removed_records: &self.removed,
                 removed_payloads: &self.dropped_payloads,
+                evictions: self
+                    .dirty_evictions
+                    .iter()
+                    .map(|sig| (sig, &self.evictions[sig]))
+                    .collect(),
+                removed_evictions: &self.removed_evictions,
             };
             if let Err(e) = self.store.commit(&batch) {
                 for (reply, _) in self.intake_replies.drain(..) {
@@ -409,19 +479,21 @@ impl Engine {
             self.removed.clear();
             self.new_payloads.clear();
             self.dropped_payloads.clear();
+            self.dirty_evictions.clear();
+            self.removed_evictions.clear();
         }
         for (reply, result) in self.intake_replies.drain(..) {
             // A client that hung up does not undo an accepted deploy.
             let _ = reply.send(result);
         }
         for effect in self.effects.drain(..) {
-            effect();
+            effect(&self.records);
         }
         Ok(())
     }
 
     fn after_commit(&mut self, effect: impl FnOnce() + Send + 'static) {
-        self.effects.push(Box::new(effect));
+        self.effects.push(Box::new(move |_| effect()));
     }
 
     fn handle(&mut self, command: Command) -> Result<(), StoreError> {
@@ -456,6 +528,23 @@ impl Engine {
                     let _ = reply.send(snapshot);
                 });
             }
+            Command::OperatorPending {
+                limit,
+                after_sequence,
+                reply,
+            } => {
+                let pending = self.pending_for_operator(limit, after_sequence);
+                self.after_commit(move || {
+                    let _ = reply.send(pending);
+                });
+            }
+            Command::Evict { sig, reason, reply } => {
+                let outcome = self.evict(&sig, reason);
+                self.after_commit(move || {
+                    let _ = reply.send(outcome);
+                });
+                self.release()?;
+            }
             Command::Connected(chain) => self.on_connected(chain)?,
             Command::Disconnected => {
                 self.connected = false;
@@ -467,6 +556,86 @@ impl Engine {
             Command::ClosedChecked { sig, result } => self.on_closed_checked(sig, result),
         }
         Ok(())
+    }
+
+    fn pending_for_operator(
+        &self,
+        limit: usize,
+        after_sequence: Option<u64>,
+    ) -> Vec<OperatorDeploy> {
+        let limit = limit.clamp(1, MAX_OPERATOR_PENDING_PAGE_SIZE);
+        let mut page = BTreeMap::new();
+        for (sig, record) in &self.records {
+            if matches!(record.state, QueueState::Queued | QueueState::Submitted)
+                && after_sequence.is_none_or(|after| after < record.sequence)
+            {
+                page.insert(record.sequence, (sig, record));
+                if page.len() > limit {
+                    page.pop_last();
+                }
+            }
+        }
+        page.into_iter()
+            .map(|(sequence, (sig, record))| OperatorDeploy {
+                sequence,
+                deploy_id: hex::encode(sig),
+                deployer: hex::encode(&record.deployer),
+                state: record.state.name(),
+                accepted_at_ms: record.accepted_at_ms,
+                submissions: record.submissions,
+                payload_bytes: record.payload_bytes,
+            })
+            .collect()
+    }
+
+    fn evict(&mut self, sig: &Sig, reason: String) -> EvictionOutcome {
+        let Some(record) = self.records.get(sig) else {
+            return self
+                .evictions
+                .get(sig)
+                .map_or(EvictionOutcome::NotFound, |entry| {
+                    eviction_outcome(entry.attempted)
+                });
+        };
+        if record.state == QueueState::InBlock {
+            return EvictionOutcome::AlreadyIncluded;
+        }
+        if record.state.is_terminal() {
+            return EvictionOutcome::AlreadyDecided;
+        }
+        if record.state == QueueState::Queued && self.chain.is_some() {
+            self.unplace(sig);
+        }
+        let record = self
+            .records
+            .remove(sig)
+            .expect("the deploy to evict is held");
+        let attempted = record.submissions > 0;
+        self.reindex(sig, Some(IndexKeys::of(&record)), None);
+        self.discount(record.state);
+        self.payload_bytes = self
+            .payload_bytes
+            .checked_sub(record.payload_bytes)
+            .expect("the evicted deploy's payload is charged");
+        self.dirty.remove(sig);
+        self.new_payloads.remove(sig);
+        self.removed.push(sig.clone());
+        self.evictions.insert(sig.clone(), Eviction {
+            valid_after: record.valid_after,
+            attempted,
+            reason,
+            at_ms: now_millis(),
+        });
+        self.dirty_evictions.insert(sig.clone());
+        self.broadcast(Transition {
+            sig: sig.clone(),
+            view: None,
+        });
+        let sig = sig.clone();
+        self.after_commit(move || {
+            tracing::info!(target: "deploy_queue::engine", sig = %hex::encode(sig), attempted, "operator evicted a deploy");
+        });
+        eviction_outcome(attempted)
     }
 
     fn intake(
@@ -485,6 +654,9 @@ impl Engine {
         let sig = deploy.sig.to_vec();
         if self.records.contains_key(&sig) {
             return Ok(Err(IntakeError::Duplicate(sig)));
+        }
+        if self.evictions.contains_key(&sig) {
+            return Ok(Err(IntakeError::Evicted));
         }
         if deploy.data.shard_id != shard.shard_id {
             return Ok(Err(IntakeError::IllegalArgument(format!(
@@ -644,6 +816,7 @@ impl Engine {
         if self.health.is_none() {
             self.health = Some(Health::new(citable_depth(&chain.shard)));
         }
+        self.prune_evictions(chain.tip, chain.shard.deploy_lifespan);
         self.chain = Some(chain);
         self.connected = true;
         self.rebuild_placement();
@@ -1044,13 +1217,16 @@ impl Engine {
     fn spawn_submit(&mut self, sig: Sig, request: DeployRequest) {
         let node = self.node.clone();
         let commands = self.commands.clone();
-        self.after_commit(move || {
+        self.effects.push(Box::new(move |records| {
+            if !records.contains_key(&sig) {
+                return;
+            }
             tokio::spawn(async move {
                 let outcome = node.submit(&request).await;
                 // The engine stopping ends the process; the outcome has no reader.
                 let _ = commands.send(Command::Submitted { sig, outcome }).await;
             });
-        });
+        }));
     }
 
     fn observe_tip(&mut self, number: i64) -> Result<(), StoreError> {
@@ -1073,6 +1249,7 @@ impl Engine {
                 .insert((last_includable(valid_after, lifespan), sequence), sig);
         }
         self.close_expired(number);
+        self.prune_evictions(number, lifespan);
         self.resubmit_stale(number)?;
         let horizon = number - citable_depth(&self.chain.as_ref().expect("a known chain").shard);
         self.created.retain(|_, sample| sample.number >= horizon);
@@ -1177,6 +1354,17 @@ impl Engine {
             self.removed.push(sig);
         }
         Ok(())
+    }
+
+    fn prune_evictions(&mut self, tip: i64, lifespan: i64) {
+        self.evictions.retain(|sig, entry| {
+            if window_open(entry.valid_after, tip.saturating_add(1), lifespan) {
+                return true;
+            }
+            self.dirty_evictions.remove(sig);
+            self.removed_evictions.push(sig.clone());
+            false
+        });
     }
 
     fn rebuild_placement(&mut self) {
@@ -1363,10 +1551,13 @@ impl Engine {
     }
 
     fn emit(&mut self, sig: &Sig) {
-        let transition = Transition {
+        self.broadcast(Transition {
             sig: sig.clone(),
-            view: self.records[sig].view(),
-        };
+            view: Some(self.records[sig].view()),
+        });
+    }
+
+    fn broadcast(&mut self, transition: Transition) {
         let transitions = self.transitions.clone();
         self.after_commit(move || {
             // No watcher is listening when the send finds no receiver.
@@ -1605,6 +1796,14 @@ fn decode_hex(what: &str, text: &str) -> Option<Vec<u8>> {
             );
             None
         }
+    }
+}
+
+fn eviction_outcome(attempted: bool) -> EvictionOutcome {
+    if attempted {
+        EvictionOutcome::RetriesStopped
+    } else {
+        EvictionOutcome::Removed
     }
 }
 

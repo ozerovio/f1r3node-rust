@@ -129,3 +129,19 @@ deploys held for undecided deploys, which the storage budget caps.
 `GET /queue/metrics` answers Prometheus metrics. `deploy_queue_refused` counts refused deploys by `reason`, the
 refusal's `error`, and by `cause`, which is `none` for a refusal without one. `GET /ws/events` relays the node's
 [event stream](websocket-events.md).
+
+## Operator eviction
+
+Set `--admin-socket` to a Unix socket path in a private directory to enable the operator API. The queue creates
+the socket with mode `0600`.
+
+- `GET /admin/deploys?limit=50` lists pending deploys in acceptance order. Pass the last `sequence` as
+  `after_sequence` to read the next page. Use the `deploy_id` from the listing to select a deploy.
+- `POST /admin/deploys/{id}/evict` accepts `{"reason":"..."}`. A successful response reports `removed` if
+  the queue never attempted to send the deploy, or `retries_stopped` if the validator may already have a copy.
+  `already_included` and `already_decided` return HTTP 409. An unknown ID returns HTTP 404.
+
+Eviction releases the queue's payload and stops it from scheduling new sends for the deploy. A request already
+in flight can still complete. The queue refuses the same signed ID with `deploy_evicted` during its validity
+window. Queue watchers receive an empty status on eviction. The validator remains the source for the deploy's
+chain status.
