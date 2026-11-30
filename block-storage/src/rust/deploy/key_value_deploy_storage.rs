@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crypto::rust::signatures::signed::Signed;
 use models::rust::casper::protocol::casper_message::DeployData;
 use rspace_plus_plus::rspace::shared::key_value_store_manager::KeyValueStoreManager;
+use shared::rust::store::atomic_store::{AtomicStoreGroup, AtomicTransaction};
 use shared::rust::store::key_value_store::{KeyValueStore, KvStoreError};
 use shared::rust::store::key_value_typed_store::KeyValueTypedStore;
 use shared::rust::store::key_value_typed_store_impl::KeyValueTypedStoreImpl;
@@ -19,6 +20,9 @@ pub const DEPLOY_STORAGE_QUARANTINE_DB: &str = "deploy_storage_quarantine";
 pub const REJECTED_DEPLOY_BUFFER_DB: &str = "rejected_deploy_buffer";
 pub const REJECTED_DEPLOY_BUFFER_QUARANTINE_DB: &str = "rejected_deploy_buffer_quarantine";
 pub const DEPLOY_STORAGE_SEEDS_DB: &str = "deploy_storage_seeds";
+pub const DEPLOY_STORAGE_EVICTIONS_DB: &str = "deploy_storage_evictions";
+const EVICTION_CUTOFF_KEY: &[u8] = b"";
+const EVICTION_PRUNE_BATCH: usize = 256;
 pub const REJECTED_DEPLOY_BUFFER_SEEDS_DB: &str = "rejected_deploy_buffer_seeds";
 
 const DEPLOY_STORE_SIZE_METRIC: &str = "deploy.store.size";
@@ -124,6 +128,7 @@ pub struct KeyValueDeployStore<N: DeployStoreName> {
     pub store: KeyValueTypedStoreImpl<ByteString, Signed<DeployData>>,
     quarantine: DeployRecordQuarantine,
     seeds: Arc<dyn KeyValueStore>,
+    evictions: Option<Arc<dyn KeyValueStore>>,
     _name: PhantomData<N>,
 }
 
@@ -132,6 +137,7 @@ pub struct PreparedDeploy {
     value: BitVector,
     sig: ByteString,
     seed: ByteString,
+    valid_after: i64,
 }
 
 pub struct DeployRecordSnapshot {
@@ -147,11 +153,22 @@ impl DeployRecordSnapshot {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreparedInsertResult {
     Inserted,
+    Evicted,
+    Expired,
     AlreadyPresent,
     Changed,
     /// Another deploy holds this deploy's name seed.
     SeedHeld(ByteString),
     Refused(PoolRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MempoolEviction {
+    Removed,
+    AlreadyEvicted,
+    AlreadyIncluded,
+    NotFound,
 }
 
 #[derive(Debug)]
@@ -184,8 +201,121 @@ pub type KeyValueDeployStorage = KeyValueDeployStore<DeployStorageName>;
 /// cross-validator coordination.
 pub type KeyValueRejectedDeployBuffer = KeyValueDeployStore<RejectedDeployBufferName>;
 
+impl KeyValueDeployStorage {
+    pub async fn new_with_evictions(
+        kvm: &mut (impl KeyValueStoreManager + ?Sized),
+    ) -> Result<Self, KvStoreError> {
+        let mut pool = Self::new(kvm).await?;
+        pool.evictions = Some(kvm.store(DEPLOY_STORAGE_EVICTIONS_DB.to_owned()).await?);
+        Ok(pool)
+    }
+
+    pub fn evict_local(&self, sig: &[u8]) -> Result<MempoolEviction, KvStoreError> {
+        if sig.is_empty() {
+            return Ok(MempoolEviction::NotFound);
+        }
+        const LIVE: usize = 0;
+        const MARKERS: usize = 1;
+        const LIVE_SEEDS: usize = 2;
+        let evictions = self.evictions.as_ref().ok_or_else(|| {
+            KvStoreError::InvalidArgument("Local deploy eviction store is unavailable".into())
+        })?;
+        let tables = AtomicStoreGroup::new(vec![
+            self.store.raw_store().clone(),
+            evictions.clone(),
+            self.seeds.clone(),
+        ])?;
+        let mut live_sizes = self.sizes()?;
+        let sig = sig.to_vec();
+        let key = self.store.encode_key(&sig)?;
+        let outcome = tables.transaction(|txn| {
+            let already_evicted = txn.get(MARKERS, &sig)?.is_some();
+            if !already_evicted {
+                let Some(bytes) = txn.get(LIVE, &key)? else {
+                    return Ok(MempoolEviction::NotFound);
+                };
+                let deploy = super::deploy_codec::decode(&bytes)?;
+                txn.put(
+                    MARKERS,
+                    sig.clone(),
+                    deploy.data.valid_after_block_number.to_le_bytes().to_vec(),
+                )?;
+            }
+            txn.delete(LIVE, &key)?;
+            Self::remove_seed_claim(txn, LIVE_SEEDS, &sig)?;
+            Ok(if already_evicted {
+                MempoolEviction::AlreadyEvicted
+            } else {
+                MempoolEviction::Removed
+            })
+        })?;
+        if outcome != MempoolEviction::NotFound {
+            live_sizes.remove(&key);
+            Self::publish(&live_sizes);
+        }
+        Ok(outcome)
+    }
+
+    fn remove_seed_claim(
+        txn: &mut AtomicTransaction<'_>,
+        slot: usize,
+        sig: &[u8],
+    ) -> Result<(), KvStoreError> {
+        let sig_key = Self::tagged(Self::SIG_SEED, sig);
+        if let Some(seed) = txn.get(slot, &sig_key)? {
+            let holder_key = Self::tagged(Self::SEED_HOLDER, &seed);
+            if txn.get(slot, &holder_key)?.as_deref() == Some(sig) {
+                txn.delete(slot, &holder_key)?;
+            }
+            txn.delete(slot, &sig_key)?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_local_evictions(&self, expired_through: i64) -> Result<usize, KvStoreError> {
+        let Some(store) = &self.evictions else {
+            return Ok(0);
+        };
+        let mut expired = Vec::new();
+        store.iterate_while(&mut |sig, height| {
+            if !sig.is_empty() && decode_eviction_height(&height)? <= expired_through {
+                expired.push(sig);
+            }
+            Ok(expired.len() < EVICTION_PRUNE_BATCH)
+        })?;
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let _sizes = self.sizes()?;
+        AtomicStoreGroup::new(vec![store.clone()])?.transaction(|txn| {
+            let cutoff = txn
+                .get(0, EVICTION_CUTOFF_KEY)?
+                .map(|height| decode_eviction_height(&height))
+                .transpose()?
+                .map_or(expired_through, |previous| previous.max(expired_through));
+            txn.put(
+                0,
+                EVICTION_CUTOFF_KEY.to_vec(),
+                cutoff.to_le_bytes().to_vec(),
+            )?;
+            let mut removed = 0;
+            for sig in expired {
+                removed += usize::from(txn.delete(0, &sig)?);
+            }
+            Ok(removed)
+        })
+    }
+}
+
+fn decode_eviction_height(bytes: &[u8]) -> Result<i64, KvStoreError> {
+    let raw = bytes.try_into().map_err(|_| {
+        KvStoreError::SerializationError("Invalid height in the deploy eviction store".into())
+    })?;
+    Ok(i64::from_le_bytes(raw))
+}
+
 impl<N: DeployStoreName> KeyValueDeployStore<N> {
-    pub async fn new(kvm: &mut impl KeyValueStoreManager) -> Result<Self, KvStoreError> {
+    pub async fn new(kvm: &mut (impl KeyValueStoreManager + ?Sized)) -> Result<Self, KvStoreError> {
         let kv_store = kvm.store(N::NAME.to_string()).await?;
         let quarantine_kv_store = kvm.store(N::QUARANTINE_NAME.to_string()).await?;
         let seeds_kv_store = kvm.store(N::SEEDS_NAME.to_string()).await?;
@@ -206,6 +336,7 @@ impl<N: DeployStoreName> KeyValueDeployStore<N> {
             ),
             quarantine,
             seeds,
+            evictions: None,
             _name: PhantomData,
         };
         storage.quarantine.restore_readable(&storage.store)?;
@@ -329,6 +460,7 @@ impl<N: DeployStoreName> KeyValueDeployStore<N> {
             value,
             sig: deploy.sig.to_vec(),
             seed: models::rust::deploy_seed::deploy_name_seed(deploy),
+            valid_after: deploy.data.valid_after_block_number,
         })
     }
 
@@ -392,6 +524,13 @@ impl<N: DeployStoreName> KeyValueDeployStore<N> {
             .contains(&self.store, &self.store.encode_key(&sig.to_vec())?)
     }
 
+    pub fn is_locally_evicted(&self, sig: &[u8]) -> Result<bool, KvStoreError> {
+        match &self.evictions {
+            Some(store) => Ok(store.get_one(&sig.to_vec())?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     pub fn inspect_sig(&self, sig: &[u8]) -> Result<DeployRecordSnapshot, KvStoreError> {
         let key = self.store.encode_key(&sig.to_vec())?;
         let (value, verified) = self.quarantine.inspect(&self.store, &key)?;
@@ -418,6 +557,22 @@ impl<N: DeployStoreName> KeyValueDeployStore<N> {
             ));
         }
         let mut sizes = self.sizes()?;
+        if let Some(store) = &self.evictions {
+            let values = store.get(&vec![deploy.sig.clone(), EVICTION_CUTOFF_KEY.to_vec()])?;
+            let [marker, cutoff] = values.as_slice() else {
+                return Err(KvStoreError::InvalidArgument(
+                    "Expected two deploy eviction entries".into(),
+                ));
+            };
+            if marker.is_some() {
+                return Ok(PreparedInsertResult::Evicted);
+            }
+            if let Some(cutoff) = cutoff {
+                if deploy.valid_after <= decode_eviction_height(cutoff)? {
+                    return Ok(PreparedInsertResult::Expired);
+                }
+            }
+        }
         if !self.matches_snapshot(snapshot)? {
             return Ok(PreparedInsertResult::Changed);
         }
